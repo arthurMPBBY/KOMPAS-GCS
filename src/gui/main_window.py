@@ -23,6 +23,10 @@ from kompas_version import __version__
 class DroneControllerGUI:
     """Main application window for drone control"""
 
+    # Longer than controller.land() waits for its reply (15 s), because a
+    # command that is still running holds "land" back.
+    LAND_ON_CLOSE_TIMEOUT_S = 30.0
+
     def __init__(self, config: dict, sim_drone=None):
         """
         Initialize GUI application
@@ -37,6 +41,7 @@ class DroneControllerGUI:
         self.preflight: Optional[PreflightChecker] = None
         self._takeoff_pending = False
         self._movement_pending = False
+        self._closing = False
         self.logger = logging.getLogger(__name__)
 
         # Core components
@@ -66,7 +71,48 @@ class DroneControllerGUI:
         self._shutdown_safety_done = False
 
     def on_closing(self):
-        """Handle window close button click."""
+        """Handle window close button click. A flying drone is landed first."""
+        if self._closing:
+            return      # already asking, or landing before quitting
+        if not (self.controller and self.controller.is_flying):
+            self._quit()
+            return
+
+        self._closing = True
+        if not messagebox.askokcancel(
+                "Drone is flying",
+                "The drone is flying. Land it before quitting?\n\n"
+                "OK: land and quit\nCancel: keep KOMPAS open",
+                icon=messagebox.WARNING, default=messagebox.CANCEL):
+            self._closing = False
+            return
+
+        landing = None
+        if self.controller.is_flying:   # it may have landed while the dialog was open
+            self.log_message("Landing before quitting...")
+            # Off the UI thread: the window has to stay usable, for the emergency stop above all.
+            landing = threading.Thread(target=self.controller.land, daemon=True)
+            landing.start()
+        self._quit_after_landing(landing, time.monotonic() + self.LAND_ON_CLOSE_TIMEOUT_S)
+
+    def _quit_after_landing(self, landing: Optional[threading.Thread], deadline: float):
+        """UI thread: quit once the drone is down, or ask if that can't be confirmed."""
+        if self.controller.is_flying:
+            if landing and landing.is_alive() and time.monotonic() < deadline:
+                self.root.after(100, self._quit_after_landing, landing, deadline)
+                return
+            self.log_message("Landing not confirmed")
+            if not messagebox.askyesno(
+                    "Landing not confirmed",
+                    "The drone did not confirm that it landed. It may still be flying.\n\n"
+                    "Quit anyway?",
+                    icon=messagebox.WARNING, default=messagebox.NO):
+                self._closing = False
+                return
+        self._closing = False
+        self._quit()
+
+    def _quit(self):
         self._app_shutdown()
         self.root.destroy()
 
